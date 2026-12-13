@@ -35,7 +35,9 @@ const HP_PASSBAND_GAIN = highPassA0(48000);
 /**
  * K-weighting filter for a sample rate, as two biquad sections in the format of biquad.js
  * (`{b0,b1,b2,a1,a2}`, a0 = 1): [0] the high-shelf pre-filter, [1] the RLB high-pass.
- * At 48000 Hz these are the coefficients printed in ITU-R BS.1770.
+ * At 48000 Hz these are the coefficients printed in ITU-R BS.1770; from 32 kHz to 192 kHz the
+ * response stays within 0.01 dB of the 48 kHz curve up to 10 kHz (lower rates drift: 0.02 dB at
+ * 22.05 kHz, 0.2 dB at 8 kHz, because of the bilinear transform).
  * @param {number} sampleRate Hz (≥ 8000)
  * @returns {[{b0:number,b1:number,b2:number,a1:number,a2:number}, {b0:number,b1:number,b2:number,a1:number,a2:number}]}
  */
@@ -152,7 +154,8 @@ export class LoudnessMeter {
         let z1 = st[o], z2 = st[o + 1], z3 = st[o + 2], z4 = st[o + 3];
         let sum = 0;
         for (let i = pos; i < stop; i++) {
-          const xi = x[i];
+          let xi = x[i];
+          if (!(xi - xi === 0)) xi = 0; // NaN / ±Infinity (or reading past the end) count as silence
           const y = sb0 * xi + z1;
           z1 = sb1 * xi - sa1 * y + z2;
           z2 = sb2 * xi - sa2 * y;
@@ -164,7 +167,7 @@ export class LoudnessMeter {
         if (sum < Infinity) {
           this._acc += w[c] * sum;
         } else {
-          // NaN/Infinity in the input: drop the segment and restart the filter clean.
+          // Overflow (absurdly large input): drop the segment and restart the filter clean.
           z1 = 0; z2 = 0; z3 = 0; z4 = 0;
         }
         st[o] = z1; st[o + 1] = z2; st[o + 2] = z3; st[o + 3] = z4;

@@ -130,6 +130,41 @@ export function biquadCoeffs(type, freq, q, gainDb, sampleRate) {
 }
 
 /**
+ * Q values (in dB, as lowpass/highpass expect them) of the 2nd-order sections that make a
+ * Butterworth (maximally flat, −3.01 dB at the cutoff) low- or high-pass of the given slope.
+ * 12 dB/octave → [−3.01]; 24 dB/octave → [2.32, −5.33]. Use the same values for the Q AudioParam
+ * of native BiquadFilterNodes so that the live filter and a drawn curve are the same filter.
+ * @param {number} slopeDbPerOctave 12, 24, 36 or 48
+ * @returns {number[]}
+ */
+export function butterworthQDb(slopeDbPerOctave) {
+  const order = Math.round(slopeDbPerOctave / 6);
+  if (order < 2 || order > 8 || order % 2 !== 0 || order * 6 !== slopeDbPerOctave) {
+    throw new RangeError(`butterworthQDb: slope must be 12, 24, 36 or 48 dB/octave, got ${slopeDbPerOctave}`);
+  }
+  const out = [];
+  for (let k = 1; k <= order / 2; k++) {
+    const q = 1 / (2 * Math.sin(((2 * k - 1) * Math.PI) / (2 * order)));
+    out.push(20 * Math.log10(q));
+  }
+  return out;
+}
+
+/**
+ * Coefficient list of a Butterworth "cut" filter (Taglia bassi / Taglia alti): one section per
+ * 12 dB/octave, to be used with `filterChannels` or `magnitudeDb`.
+ * @param {'highpass'|'lowpass'} type
+ * @param {number} freq cutoff (−3.01 dB) in Hz
+ * @param {number} slopeDbPerOctave 12, 24, 36 or 48
+ * @param {number} sampleRate
+ * @returns {BiquadCoeffs[]}
+ */
+export function cutFilterCoeffs(type, freq, slopeDbPerOctave, sampleRate) {
+  if (type !== 'highpass' && type !== 'lowpass') throw new RangeError(`cutFilterCoeffs: type must be highpass or lowpass, got "${type}"`);
+  return butterworthQDb(slopeDbPerOctave).map((qDb) => biquadCoeffs(type, freq, qDb, 0, sampleRate));
+}
+
+/**
  * Magnitude response in dB at the given frequencies.
  * `coeffs` may be one coefficient set or a list (a cascade: the dB values add up), which is what
  * an EQ curve needs. Returns a Float64Array aligned with `freqs`; −Infinity where the response is
@@ -168,6 +203,13 @@ export function magnitudeDb(coeffs, freqs, sampleRate) {
   return out;
 }
 
+function checkCoeffs(c) {
+  if (!c || !Number.isFinite(c.b0) || !Number.isFinite(c.b1) || !Number.isFinite(c.b2) ||
+      !Number.isFinite(c.a1) || !Number.isFinite(c.a2)) {
+    throw new TypeError('biquad coefficients must be {b0, b1, b2, a1, a2} with finite numbers (see biquadCoeffs)');
+  }
+}
+
 // Scratch block for cascades: sections run on a Float64 copy so nothing is rounded to float32
 // between the stages of a cascade.
 const BLOCK = 8192;
@@ -188,10 +230,15 @@ export class Biquad {
     this.setCoeffs(coeffs);
   }
 
-  /** Replace the coefficients, keeping the filter state (click-free for small changes). */
+  /**
+   * Replace the coefficients, keeping the filter state (click-free for small changes).
+   * Throws a TypeError for anything that is not five finite numbers, so a wrong argument can
+   * never turn into NaN audio.
+   */
   setCoeffs(coeffs) {
-    this.b0 = +coeffs.b0; this.b1 = +coeffs.b1; this.b2 = +coeffs.b2;
-    this.a1 = +coeffs.a1; this.a2 = +coeffs.a2;
+    checkCoeffs(coeffs);
+    this.b0 = coeffs.b0; this.b1 = coeffs.b1; this.b2 = coeffs.b2;
+    this.a1 = coeffs.a1; this.a2 = coeffs.a2;
     return this;
   }
 
@@ -222,13 +269,14 @@ export class Biquad {
     const o = channel * 2;
     let z1 = z[o], z2 = z[o + 1];
     for (let i = start; i < end; i++) {
-      const xi = x[i];
+      let xi = x[i];
+      if (!(xi - xi === 0)) xi = 0; // NaN / ±Infinity count as silence instead of poisoning the state
       const y = b0 * xi + z1;
       z1 = b1 * xi - a1 * y + z2;
       z2 = b2 * xi - a2 * y;
       x[i] = y;
     }
-    // A NaN/Infinity sample must not poison the filter forever.
+    // Unstable coefficients must not leave Infinity/NaN behind for the next block.
     if (!(Math.abs(z1) < Infinity) || !(Math.abs(z2) < Infinity)) { z1 = 0; z2 = 0; }
     z[o] = z1; z[o + 1] = z2;
     return x;
@@ -265,7 +313,10 @@ function cascadeInPlace(x, list) {
   const buf = new Float64Array(Math.min(BLOCK, n));
   for (let pos = 0; pos < n; pos += BLOCK) {
     const len = Math.min(BLOCK, n - pos);
-    for (let i = 0; i < len; i++) buf[i] = x[pos + i];
+    for (let i = 0; i < len; i++) {
+      const v = x[pos + i];
+      buf[i] = v - v === 0 ? v : 0; // NaN / ±Infinity count as silence
+    }
     for (let s = 0; s < sections; s++) {
       const { b0, b1, b2, a1, a2 } = list[s];
       let z1 = state[2 * s], z2 = state[2 * s + 1];
@@ -294,6 +345,7 @@ function cascadeInPlace(x, list) {
  */
 export function filterChannelsInPlace(channels, coeffsList) {
   const list = Array.isArray(coeffsList) ? coeffsList : [coeffsList];
+  list.forEach(checkCoeffs);
   for (let c = 0; c < channels.length; c++) cascadeInPlace(channels[c], list);
   return channels;
 }
@@ -307,6 +359,7 @@ export function filterChannelsInPlace(channels, coeffsList) {
  */
 export function filterChannels(channels, coeffsList) {
   const list = Array.isArray(coeffsList) ? coeffsList : [coeffsList];
+  list.forEach(checkCoeffs);
   const out = new Array(channels.length);
   for (let c = 0; c < channels.length; c++) {
     const y = Float32Array.from(channels[c]);
