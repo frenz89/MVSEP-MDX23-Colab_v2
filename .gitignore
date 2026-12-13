@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Node
+node_modules/
+
+# Downloaded model weights (fetched at run time)
+models/*.ckpt
+models/*.onnx
+models/*.th
+models/*.pth
+
+# Studio runtime data
+studio_output/
